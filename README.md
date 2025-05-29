@@ -1,17 +1,141 @@
-# Serverless Slack App with OpenAI and Stability AI Integration
+# AI-Powered Slack Bot with OpenAI, Stability AI, and MCP Integration
 
 ## Description
 
-This document details the setup and deployment of a serverless Slack application that integrates with OpenAI and Stability AI to process and respond to Slack messages. The app utilizes AWS Lambda, AWS Secrets Manager, DynamoDB, and the Slack, OpenAI, and Stability AI SDKs.
+A sophisticated serverless Slack bot that combines the power of OpenAI's GPT-4 Turbo, DALL-E 3, Stability AI's SD3 Turbo, and various Model Context Protocol (MCP) integrations to provide an engaging and interactive experience in your Slack workspace. The bot features advanced conversation management, interactive polls, code analysis, image generation, and enhanced documentation capabilities.
 
-## Requirements
+## Features
 
-- AWS Account
-- Slack Account
-- OpenAI Account
-- Stability AI Account
+### 🤖 Conversation & Text Processing
+- **Smart Conversations**: Powered by GPT-4 Turbo with context-aware responses
+- **Function Calling**: Built-in support for weather information and other functions
+- **Text Summarization**: Condense long text into concise summaries
+- **Conversation History**: Maintains context within threads for coherent discussions
+- **Stop Word Support**: Use "завали!" to stop the bot in any thread
 
-## Installation Steps
+### 🎨 Image Generation & Analysis
+- **DALL-E 3 Integration**: Generate high-quality images with style options
+  - Multiple size options (1024x1024, 1792x1024, 1024x1792)
+  - Style presets (vivid, natural)
+  - Quality settings (standard, HD)
+- **Stability AI SD3 Turbo**: Alternative image generation with:
+  - Style presets (cinematic, anime, photographic)
+  - Negative prompts
+  - Custom aspect ratios
+- **Image Analysis**: Analyze images using GPT-4 Vision
+  - Detailed visual descriptions
+  - Object recognition
+  - Scene understanding
+
+### 💻 Code Analysis
+- **Interactive Code Review**: Submit code for analysis through modals
+- **Multiple Analysis Types**:
+  - Code Review: Best practices and improvements
+  - Security Analysis: Vulnerability detection
+  - Performance Analysis: Optimization suggestions
+
+### 📊 Interactive Features
+- **Polls**: Create and manage interactive polls
+  - Multiple choice options
+  - Real-time vote counting
+  - Thread-based discussions
+- **Modals**: User-friendly interfaces for:
+  - Image generation with style/size options
+  - Code analysis with type selection
+  - Custom form submissions
+
+### 📁 File Handling
+- **Supported File Types**:
+  - Images (JPEG, PNG, GIF)
+  - Text files
+  - JSON files
+- **File Analysis**:
+  - Image analysis with GPT-4 Vision
+  - Text summarization
+  - Code analysis
+- **Size Limits**: Configurable file size restrictions
+
+### 🔒 Security & Reliability
+- **AWS Secrets Manager**: Secure storage of API keys
+- **Rate Limiting**: Configurable request limits
+- **Error Handling**: Comprehensive error management
+- **Retry Logic**: Automatic retries for API calls
+- **Structured Logging**: Detailed logging for debugging
+
+### 🔍 MCP Integrations
+- **Context7 Documentation**: Access up-to-date library documentation
+  - Real-time documentation retrieval
+  - Topic-specific documentation
+  - Caching for improved performance
+- **Smithery AI Analysis**: Advanced code analysis capabilities
+  - Security analysis
+  - Performance optimization
+  - Best practices review
+- **Sequential Thinking**: Complex problem-solving with step-by-step reasoning
+  - Structured thinking process
+  - Multiple analysis steps
+  - Detailed reasoning chains
+
+## Commands
+
+### Text Commands
+- `згенеруй зображення: [description]` - Generate image with DALL-E 3
+- `generate image: [description]` - Generate image with Stability AI
+- `analyze code: [code]` - Analyze code (opens modal)
+- `weather in [location]` - Get weather information
+- `create poll: [question]` - Create a poll (new line for each option)
+- `summarize: [text]` - Summarize text
+
+### MCP Commands
+- `get docs [library_id] [topic]` - Get library documentation using Context7
+  - Example: `get docs /react/hooks useState`
+  - Example: `get docs /python/fastapi routing`
+- `think about [problem]` - Use Sequential Thinking for complex problem-solving
+  - Example: `think about How to implement a scalable microservices architecture?`
+  - Example: `think about What's the best way to optimize this database query?`
+- `analyze with smithery [type]` - Analyze code using Smithery AI
+  - Types: security, performance, best_practices
+  - Example: 
+    ```
+    analyze with smithery security
+    def process_user_input(user_input):
+        return eval(user_input)  # Dangerous!
+    ```
+
+## Technical Details
+
+### AWS Infrastructure
+- **Lambda**: Serverless function execution
+- **Secrets Manager**: Secure credential storage
+- **DynamoDB**: State management
+- **CloudWatch**: Logging and monitoring
+
+### API Integrations
+- **Slack API**: Event handling and message posting
+- **OpenAI API**: GPT-4, DALL-E 3, Vision
+- **Stability AI API**: SD3 Turbo image generation
+- **Context7 MCP**: Library documentation
+- **Smithery AI MCP**: Code analysis
+- **Sequential Thinking MCP**: Complex reasoning
+
+### Security
+- OAuth 2.0 authentication
+- API key rotation support
+- Rate limiting
+- File type validation
+- Size restrictions
+
+### MCP Configuration
+```bash
+# MCP Settings
+MCP_ENABLED=true
+CONTEXT7_MIN_TOKENS=10000
+LIBRARY_DOCS_CACHE_TTL=3600
+MAX_CONCURRENT_REQUESTS=5
+MCP_TIMEOUT=30
+```
+
+## Installation
 
 ### Step 1: Create AWS Secrets
 
@@ -78,60 +202,64 @@ Set the following environment variables in the AWS Lambda configuration:
 
 Upon deployment, AWS SAM will provide an API endpoint URL. Configure this URL in your Slack application settings under **Event Subscriptions**.
 
-## Code Overview
+## Configuration
 
-### Lambda Function: `lambda_handler`
+### Environment Variables
+```bash
+SLACK_BOT_TOKEN_SECRET_NAME=your_slack_token_secret
+SLACK_SIGNING_SECRET_NAME=your_signing_secret
+OPENAI_API_KEY_SECRET_NAME=your_openai_key_secret
+STABILITY_API_KEY_SECRET_NAME=your_stability_key_secret
+```
 
-This function processes incoming Slack events, checks for new messages, and responds appropriately. It can generate text responses or images based on commands received.
+### Slack App Configuration
+Required OAuth Scopes:
+- `app_mentions:read`
+- `channels:history`
+- `channels:read`
+- `chat:write`
+- `chat:write.public`
+- `commands`
+- `files:read`
+- `files:write`
+- `groups:history`
+- `im:history`
+- `incoming-webhook`
+- `mpim:history`
+- `reactions:write`
+- `users:read`
 
-### Handling Text Commands
+### Bot Events
+- `message.channels`
+- `message.groups`
+- `message.im`
+- `message.mpim`
+- `app_mention`
+- `reaction_added`
 
-The application listens for specific text commands to trigger responses. For example, if a message contains "згенеруй зображення:", the bot will generate an image based on the provided description.
+## Development
 
-### Image Generation
+### Local Development
+1. Clone the repository
+2. Install dependencies: `pip install -r requirements.txt`
+3. Set up environment variables
+4. Run tests: `pytest`
+5. Deploy: `sam build && sam deploy`
 
-The bot uses the OpenAI DALL-E model and Stability AI's sd3 model to generate images based on text descriptions. The generated images are then uploaded to Slack with a specified initial comment.
+### Testing
+- Unit tests for each module
+- Integration tests for API interactions
+- End-to-end tests for Slack events
 
-### Vision and File Analysis
+## Contributing
+1. Fork the repository
+2. Create a feature branch
+3. Commit your changes
+4. Push to the branch
+5. Create a Pull Request
 
-The bot can analyze images and other file types uploaded to Slack. When a file is shared, the bot processes the file, determines its type, and then either analyzes the image content or processes other document types accordingly.
+## License
+MIT License - see LICENSE file for details
 
-### Secrets Management
-
-Utilizes AWS Secrets Manager to securely store and retrieve the Slack Bot Token, OpenAI API Key, and Stability API Key.
-
-### DynamoDB Integration
-
-A DynamoDB table is used to store the last responded message timestamp for each thread, ensuring that the bot responds only once per message.
-
-### OpenAI and Stability AI Integration
-
-Uses the OpenAI Python SDK and Stability AI API to generate responses or images based on the text received from Slack messages.
-
-### Error Handling
-
-Comprehensive logging and error handling are implemented to manage and debug API calls and response generation.
-
-### Stop Word Functionality
-
-The bot includes a stop word functionality to prevent further responses in a thread if a specific word or phrase is detected. This allows users to stop the bot from responding in a particular thread by using the configured stop word.
-
-### Example Prompts for Each Function
-
-#### Generate Image (OpenAI DALL-E 3)
-
-- **Command**: згенеруй зображення: [description]
-- **Example**: згенеруй зображення: сонячний день у парку з дітьми, що граються
-
-#### Generate Diffusion Image (Stability AI sd3)
-
-- **Command**: generate image: [description]
-- **Example**: generate image: picturesque sunset on the beach
-
-## Additional Notes
-
-- Ensure that your AWS IAM roles and policies are correctly set up to allow Lambda functions to access Secrets Manager, DynamoDB, and post logs.
-- Update your Slack, OpenAI, and Stability API keys periodically for security.
-- For a detailed guide on creating a Slack app and adding permissions, refer to the [Slack API documentation](https://api.slack.com/apps).
-
-By following these steps, your Serverless Slack App with OpenAI and Stability AI integration should be fully functional, allowing interactive, AI-powered responses within your Slack channels.
+## Support
+For issues and feature requests, please create an issue in the repository.

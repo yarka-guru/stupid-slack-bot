@@ -1,86 +1,135 @@
-import os
 import json
-import base64
 import logging
-import requests
-from slack_sdk import WebClient
-from slack_sdk.errors import SlackApiError
-from openai import OpenAI
-import boto3
-from botocore.exceptions import ClientError
-from config import config
+import os
+from typing import Dict, Any, Optional
+import structlog
+import asyncio
+from .slack.client import SlackClient
+from .slack.interactive import InteractiveHandler
+from .openai.client import OpenAIClient
+from .utils.secrets import SecretsManager
+from .utils.mcp_handler import MCPHandler
+from .config.settings import get_settings
 
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
+# Configure structured logging
+structlog.configure(
+    processors=[
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.JSONRenderer()
+    ]
+)
+logger = structlog.get_logger()
 
-secrets_client = boto3.client('secretsmanager')
+# Initialize settings and clients
+settings = get_settings()
+secrets_manager = SecretsManager()
 
+# Get secrets
+slack_bot_token = secrets_manager.get_secret(settings.slack_bot_token_secret_name)['SLACK_BOT_TOKEN']
+slack_signing_secret = secrets_manager.get_secret(settings.slack_signing_secret_name)['SLACK_SIGNING_SECRET']
+openai_api_key = secrets_manager.get_secret(settings.openai_api_key_secret_name)['OPENAI_API_KEY']
+stability_api_key = secrets_manager.get_secret(settings.stability_api_key_secret_name)['STABILITY_API_KEY']
 
-def get_secret(secret_name):
+# Initialize clients
+slack_client = SlackClient(token=slack_bot_token)
+interactive_handler = InteractiveHandler(client=slack_client.client)
+openai_client = OpenAIClient(api_key=openai_api_key)
+
+# Initialize MCP handler
+mcp_handler = MCPHandler()
+
+def lambda_handler(event: Dict[str, Any], _: Any) -> Dict[str, Any]:
+    """
+    AWS Lambda handler for processing Slack events.
+    
+    Args:
+        event: The Lambda event containing the Slack event
+        _: Lambda context (unused)
+        
+    Returns:
+        Dict containing the response status code and body
+    """
+    logger.info("received_event", event=event)
+    
     try:
-        response = secrets_client.get_secret_value(SecretId=secret_name)
-        secret = json.loads(response.get('SecretString') or base64.b64decode(response.get('SecretBinary')))
-        return secret if secret else logger.error(f"No secret value found for {secret_name}")
-    except ClientError as e:
-        logger.error(f"Unable to retrieve secret {secret_name}: {str(e)}")
-        raise e
-
-
-slack_bot_token = get_secret(os.getenv('SLACK_BOT_TOKEN_SECRET_NAME'))['SLACK_BOT_TOKEN']
-openai_api_key = get_secret(os.getenv('OPENAI_API_KEY_SECRET_NAME'))['OPENAI_API_KEY']
-stability_api_key = get_secret(os.getenv('STABILITY_API_KEY_SECRET_NAME'))['STABILITY_API_KEY']
-
-slack_client = WebClient(token=slack_bot_token)
-bot_user_id = slack_client.auth_test()["user_id"]
-openai_client = OpenAI(api_key=openai_api_key)
-
-
-def lambda_handler(event, _):
-    logger.info("Received event: %s", json.dumps(event))
-    event_body = json.loads(event.get('body', '{}'))
-
-    if 'challenge' in event_body:
-        return respond_to_challenge(event_body['challenge'])
-
-    try:
+        # Handle interactive messages
+        if event.get('headers', {}).get('Content-Type') == 'application/x-www-form-urlencoded':
+            return handle_interactive_message(event)
+            
+        event_body = json.loads(event.get('body', '{}'))
+        
+        # Handle Slack URL verification
+        if 'challenge' in event_body:
+            return respond_to_challenge(event_body['challenge'])
+            
+        # Process Slack event
         slack_event = event_body.get('event', {})
-        logger.info("Processing Slack event: %s", json.dumps(slack_event))
-
-        if slack_event.get('user') == bot_user_id:
+        logger.info("processing_slack_event", event=slack_event)
+        
+        # Ignore bot's own messages
+        if slack_event.get('user') == slack_client.bot_user_id:
             return {'statusCode': 200, 'body': 'Event ignored'}
-
+            
+        # Get event details
         response_channel = slack_event.get('channel')
         thread_ts = slack_event.get('thread_ts') or slack_event.get('ts')
-
-        thread_messages = get_thread_messages(response_channel, thread_ts)
-        if is_latest_message_from_bot(thread_messages):
-            logger.info("Latest message in thread is from bot, skipping response.")
-            return {'statusCode': 200, 'body': 'Latest message from bot, no response'}
-
-        if contains_stop_word(thread_messages):
-            logger.info("Stop word detected in thread: %s", thread_ts)
-            return {'statusCode': 200, 'body': 'Stop word detected, no response'}
-
+        
+        # Get thread messages
+        thread_messages = slack_client.get_thread_messages(response_channel, thread_ts)
+        
+        # Check if we should process this event
+        if not should_process_event(thread_messages, slack_event):
+            return {'statusCode': 200, 'body': 'Event skipped'}
+            
+        # Process the event based on its type
         if slack_event.get('subtype') == 'file_share':
             handle_file_share_event(slack_event, response_channel, thread_ts, thread_messages)
         elif 'text' in slack_event:
             handle_text_event(slack_event, response_channel, thread_ts, thread_messages)
         else:
-            logger.info("No content to process in the event")
+            logger.info("no_content_to_process")
             return {'statusCode': 200, 'body': 'No content to process'}
-
+            
+        return {'statusCode': 200, 'body': 'Event processed successfully'}
+        
     except Exception as e:
-        logger.error(f"Error processing Slack event: {str(e)}")
+        logger.error("error_processing_event", error=str(e), exc_info=True)
         return {'statusCode': 500, 'body': f'Error processing event: {str(e)}'}
 
 
-def is_latest_message_from_bot(thread_messages):
-    if thread_messages and thread_messages[-1].get('user') == bot_user_id:
-        return True
-    return False
+def handle_interactive_message(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Handle interactive message callbacks."""
+    try:
+        # Parse the form data
+        body = event.get('body', '')
+        payload = json.loads(body.split('payload=')[1])
+        
+        # Handle the interaction
+        interactive_handler.handle_interaction(payload)
+        
+        return {'statusCode': 200, 'body': ''}
+    except Exception as e:
+        logger.error("error_handling_interaction", error=str(e))
+        return {'statusCode': 500, 'body': f'Error handling interaction: {str(e)}'}
 
 
-def respond_to_challenge(challenge):
+def should_process_event(thread_messages: list, slack_event: Dict[str, Any]) -> bool:
+    """Determine if we should process this event."""
+    # Check if latest message is from bot
+    if thread_messages and thread_messages[-1].get('user') == slack_client.bot_user_id:
+        logger.info("latest_message_from_bot")
+        return False
+        
+    # Check for stop word
+    if any(settings.stop_word in msg.get('text', '').lower() for msg in thread_messages):
+        logger.info("stop_word_detected")
+        return False
+        
+    return True
+
+
+def respond_to_challenge(challenge: str) -> Dict[str, Any]:
+    """Respond to Slack's URL verification challenge."""
     return {
         'statusCode': 200,
         'body': json.dumps({'challenge': challenge}),
@@ -88,217 +137,215 @@ def respond_to_challenge(challenge):
     }
 
 
-def get_thread_messages(channel, thread_ts):
-    try:
-        response = slack_client.conversations_replies(channel=channel, ts=thread_ts, inclusive=True, limit=100)
-        messages = response.get('messages', [])
-        while response['has_more']:
-            response = slack_client.conversations_replies(channel=channel, ts=thread_ts,
-                                                          cursor=response['response_metadata']['next_cursor'],
-                                                          inclusive=True, limit=100)
-            messages.extend(response.get('messages', []))
-        return messages
-    except SlackApiError as e:
-        logger.error(f"Error fetching thread messages: {str(e)}")
-        return []
-
-
-def contains_stop_word(messages):
-    return any(config["stop_word"] in message.get('text', '').lower() for message in messages)
-
-
-def handle_file_share_event(slack_event, response_channel, thread_ts, thread_messages):
-    logger.info("Processing file share event")
+def handle_file_share_event(slack_event: Dict[str, Any], channel: str, 
+                          thread_ts: str, thread_messages: list) -> None:
+    """Handle file share events."""
+    logger.info("processing_file_share_event")
     user_content = slack_event.get('text', '')
+    
     for file in slack_event.get('files', []):
-        process_file(file, response_channel, thread_ts, user_content, thread_messages)
-
-
-def handle_text_event(slack_event, response_channel, thread_ts, thread_messages):
-    text_content = slack_event['text'].lower()
-    command = next((cmd for cmd in config["text_commands"].values() if cmd in text_content), None)
-    if command:
-        process_command(command, text_content, response_channel, thread_ts, thread_messages)
-    else:
-        openai_response = generate_openai_response(text_content, thread_messages)
-        post_message_to_slack(response_channel, openai_response, thread_ts)
-
-
-def process_command(command, text_content, response_channel, thread_ts, thread_messages):
-    description = text_content.split(command, 1)[1].strip()
-    if command == config["text_commands"]["generate_image"]:
-        image_data = openai_image_generation(description)
-        if image_data:
-            post_image_file_to_slack(response_channel, image_data, thread_ts,
-                                     config["image_generation"]["initial_comment"])
-    elif command == config["text_commands"]["generate_diffusion_image"]:
-        diffusion_image_data = generate_stability_image(description)
-        if diffusion_image_data:
-            post_image_file_to_slack(response_channel, diffusion_image_data, thread_ts,
-                                     config["diffusion_image_generation"]["initial_comment"])
-
-
-def process_file(file, channel, thread_ts, user_content, thread_messages):
-    try:
-        file_url = file['url_private']
-        headers = {'Authorization': f'Bearer {slack_bot_token}'}
-        logger.info("Downloading file from: %s", file_url)
-        response = requests.get(file_url, headers=headers)
-        if response.status_code == 200:
+        try:
+            # Check file type and size
+            if file['mimetype'] not in settings.allowed_file_types:
+                logger.info("unsupported_file_type", mimetype=file['mimetype'])
+                slack_client.post_message(channel, "Unsupported file type.", thread_ts)
+                continue
+                
+            if file['size'] > settings.max_file_size:
+                logger.info("file_too_large", size=file['size'])
+                slack_client.post_message(channel, "File is too large.", thread_ts)
+                continue
+            
+            file_data = slack_client.download_file(file['url_private'])
             file_path = '/tmp/uploaded_file'
+            
             with open(file_path, 'wb') as f:
-                f.write(response.content)
-            logger.info("File downloaded and saved: %s", file_path)
-            analyze_file(file_path, file['mimetype'], channel, thread_ts, user_content, thread_messages)
-        else:
-            logger.error(f"Failed to download the file: {file_url}")
-    except Exception as e:
-        logger.error(f"Error processing file: {str(e)}")
+                f.write(file_data)
+                
+            if file['mimetype'].startswith('image/'):
+                analysis = openai_client.analyze_image(file_path, user_content)
+                slack_client.post_message(channel, analysis, thread_ts)
+            elif file['mimetype'] == 'text/plain':
+                with open(file_path, 'r') as f:
+                    content = f.read()
+                if 'code' in user_content.lower():
+                    # Create code analysis modal
+                    trigger_id = slack_event.get('trigger_id')
+                    if trigger_id:
+                        interactive_handler.create_code_analysis_modal(trigger_id, content)
+                    else:
+                        analysis = openai_client.analyze_code(content, 'review')
+                        slack_client.post_message(channel, analysis, thread_ts)
+                else:
+                    summary = openai_client.summarize_text(content)
+                    slack_client.post_message(channel, summary, thread_ts)
+            else:
+                logger.info("unsupported_file_type", mimetype=file['mimetype'])
+                
+        except Exception as e:
+            logger.error("error_processing_file", error=str(e))
+            slack_client.post_message(channel, "Failed to process the file.", thread_ts)
 
 
-def analyze_file(file_path, mimetype, channel, thread_ts, user_content, thread_messages):
-    if mimetype.startswith('image/'):
-        analyze_image(file_path, channel, thread_ts, user_content, thread_messages)
+def handle_text_event(slack_event: Dict[str, Any], channel: str, 
+                     thread_ts: str, thread_messages: list) -> None:
+    """Handle text events."""
+    text_content = slack_event['text'].lower()
+    
+    # Check for commands
+    command = next((cmd for cmd in settings.text_commands.values() 
+                   if cmd in text_content), None)
+                   
+    if command:
+        handle_command(command, text_content, channel, thread_ts, thread_messages, slack_event)
     else:
-        analyze_document(file_path, channel, thread_ts, mimetype, user_content, thread_messages)
+        # Generate regular response
+        response = openai_client.generate_text_response(text_content, channel, thread_ts)
+        slack_client.post_message(channel, response, thread_ts)
 
 
-def encode_image(image_path):
-    with open(image_path, "rb") as image_file:
-        return base64.b64encode(image_file.read()).decode('utf-8')
-
-
-def analyze_image(file_path, channel, thread_ts, user_content, thread_messages):
-    user_content = user_content or config["image_analysis"]["analysis_prompt"]
-    try:
-        base64_image = encode_image(file_path)
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {openai_api_key}"
-        }
-        payload = {
-            "model": config["image_analysis"]["model"],
-            "messages": [
-                {"role": "user", "content": [
-                    {"type": "text", "text": user_content},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
-                ]}
-            ],
-            "max_tokens": config["image_analysis"]["max_tokens"]
-        }
-        response = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload)
-        analysis_result = response.json()['choices'][0]['message']['content']
-        post_message_to_slack(channel, analysis_result, thread_ts)
-    except Exception as e:
-        logger.error(f"Failed to analyze image with OpenAI: {str(e)}")
-        post_message_to_slack(channel, "Failed to analyze the image.", thread_ts)
-
-
-def analyze_document(file_path, channel, thread_ts, mimetype, user_content, thread_messages):
-    user_content = user_content or config["image_analysis"]["analysis_prompt"]
-    try:
-        with open(file_path, "rb") as f:
-            file_bytes = f.read()
-        base64_file = base64.b64encode(file_bytes).decode('utf-8')
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {openai_api_key}"
-        }
-        payload = {
-            "model": config["image_analysis"]["model"],
-            "messages": [
-                {"role": "user", "content": [
-                    {"type": "text", "text": user_content},
-                    {"type": "file", "file": {"file": f"data:{mimetype};base64,{base64_file}"}}
-                ]}
-            ],
-            "max_tokens": config["image_analysis"]["max_tokens"]
-        }
-        response = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload)
-        analysis_result = response.json()['choices'][0]['message']['content']
-        post_message_to_slack(channel, f"Document analysis result: {analysis_result}", thread_ts)
-    except Exception as e:
-        logger.error(f"Failed to analyze document with OpenAI: {str(e)}")
-        post_message_to_slack(channel, "Failed to analyze the document.", thread_ts)
-
-
-def openai_image_generation(description):
-    try:
-        response = openai_client.images.generate(prompt=description, n=config["image_generation"]["n"],
-                                                 size=config["image_generation"]["size"],
-                                                 model=config["image_generation"]["model"])
-        image_url = response.data[0].url
-        image_response = requests.get(image_url)
-        image_response.raise_for_status()
-        return image_response.content
-    except Exception as e:
-        logger.error(f"Failed to generate image with OpenAI: {str(e)}")
-        return None
-
-
-def generate_stability_image(description):
-    try:
-        response = requests.post(
-            config["diffusion_image_generation"]["endpoint"],
-            headers={
-                "Authorization": f"Bearer {stability_api_key}",
-                "Accept": "image/*"
-            },
-            files={"none": ''},
-            data={
-                "prompt": description,
-                "aspect_ratio": config["diffusion_image_generation"].get("aspect_ratio", "1:1"),
-                "mode": config["diffusion_image_generation"].get("mode", "text-to-image"),
-                "model": config["diffusion_image_generation"].get("model", "sd3-turbo"),
-                "output_format": config["diffusion_image_generation"].get("output_format", "jpeg")
-            }
+def handle_command(command: str, text_content: str, channel: str, 
+                  thread_ts: str, thread_messages: list, slack_event: Dict[str, Any]) -> None:
+    """Handle bot commands."""
+    description = text_content.split(command, 1)[1].strip()
+    
+    if command == settings.text_commands["generate_image"]:
+        # Create image generation modal
+        trigger_id = slack_event.get('trigger_id')
+        if trigger_id and settings.interactive.enabled:
+            interactive_handler.create_image_generation_modal(trigger_id)
+        else:
+            image_data = openai_client.generate_image(description)
+            if image_data:
+                slack_client.post_image(
+                    channel, 
+                    image_data, 
+                    thread_ts,
+                    settings.image_generation.initial_comment
+                )
+                
+    elif command == settings.text_commands["generate_diffusion_image"]:
+        image_data = openai_client.generate_stability_image(
+            description, 
+            stability_api_key,
+            style_preset="cinematic"
         )
-        response.raise_for_status()
-        return response.content
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Failed to generate image with Stability AI: {str(e)}")
-        return None
-
-
-def post_image_file_to_slack(channel, image_data, thread_ts, initial_comment):
-    try:
-        file_path = '/tmp/generated_image.png'
-        with open(file_path, 'wb') as f:
-            f.write(image_data)
-        response = slack_client.files_upload_v2(
-            channel=channel,
-            initial_comment=initial_comment,
-            file=file_path,
-            filename='generated_image.png',
-            thread_ts=thread_ts
+        if image_data:
+            slack_client.post_image(
+                channel,
+                image_data,
+                thread_ts,
+                settings.diffusion_image_generation.initial_comment
+            )
+            
+    elif command == settings.text_commands["create_poll"]:
+        # Parse poll options
+        try:
+            question, *options = description.split('\n')
+            if len(options) < 2:
+                raise ValueError("Poll must have at least 2 options")
+            interactive_handler.create_poll(channel, question, options, thread_ts)
+        except Exception as e:
+            logger.error("error_creating_poll", error=str(e))
+            slack_client.post_message(
+                channel,
+                "Failed to create poll. Please provide a question and at least 2 options, each on a new line.",
+                thread_ts
+            )
+            
+    elif command == settings.text_commands["get_weather"]:
+        # Weather information will be handled by function calling
+        response = openai_client.generate_text_response(
+            f"What's the weather like in {description}?",
+            channel,
+            thread_ts
         )
-        logger.info(f"Posted image to Slack: {response['file']['permalink']}")
-    except SlackApiError as e:
-        logger.error(f"Slack API Error: {str(e)}")
+        slack_client.post_message(channel, response, thread_ts)
+        
+    elif command == settings.text_commands["summarize"]:
+        summary = openai_client.summarize_text(description)
+        slack_client.post_message(channel, summary, thread_ts)
 
+    elif command == settings.text_commands["get_docs"]:
+        # Handle Context7 documentation request
+        try:
+            # Parse library and optional topic
+            parts = description.split(" ", 1)
+            library_id = parts[0]
+            topic = parts[1] if len(parts) > 1 else None
+            
+            # Get documentation asynchronously
+            docs = asyncio.run(mcp_handler.get_library_docs(library_id, topic))
+            
+            # Format and send response
+            response = f"📚 Documentation for {library_id}:\n\n{docs.get('content', 'No documentation found.')}"
+            slack_client.post_message(channel, response, thread_ts)
+            
+        except Exception as e:
+            logger.error("error_getting_docs", error=str(e))
+            slack_client.post_message(
+                channel,
+                f"Failed to get documentation. Error: {str(e)}",
+                thread_ts
+            )
+            
+    elif command == settings.text_commands["think_about"]:
+        # Handle Sequential Thinking request
+        try:
+            # Use predefined thinking steps
+            steps = settings.mcp.sequential_thinking_steps
+            
+            # Get thinking process asynchronously
+            result = asyncio.run(mcp_handler.sequential_thinking(description, steps))
+            
+            # Format and send response
+            response = "🤔 Thinking Process:\n\n"
+            for step, content in result.get("steps", {}).items():
+                response += f"*{step.replace('_', ' ').title()}*:\n{content}\n\n"
+            
+            slack_client.post_message(channel, response, thread_ts)
+            
+        except Exception as e:
+            logger.error("error_in_thinking", error=str(e))
+            slack_client.post_message(
+                channel,
+                f"Failed to process thinking request. Error: {str(e)}",
+                thread_ts
+            )
+            
+    elif command == settings.text_commands["analyze_with_smithery"]:
+        # Handle Smithery AI code analysis
+        try:
+            # Parse analysis type and code
+            parts = description.split("\n", 1)
+            if len(parts) != 2:
+                raise ValueError("Please provide analysis type and code separated by a newline")
+                
+            analysis_type = parts[0].strip()
+            code = parts[1].strip()
+            
+            if analysis_type not in settings.mcp.smithery_analysis_types:
+                raise ValueError(f"Invalid analysis type. Choose from: {', '.join(settings.mcp.smithery_analysis_types)}")
+            
+            # Get analysis asynchronously
+            result = asyncio.run(mcp_handler.analyze_code_with_smithery(code, analysis_type))
+            
+            # Format and send response
+            response = f"🔍 {analysis_type.replace('_', ' ').title()} Analysis:\n\n{result.get('analysis', 'No analysis available.')}"
+            slack_client.post_message(channel, response, thread_ts)
+            
+        except Exception as e:
+            logger.error("error_in_smithery_analysis", error=str(e))
+            slack_client.post_message(
+                channel,
+                f"Failed to analyze code. Error: {str(e)}",
+                thread_ts
+            )
 
-def generate_openai_response(content, thread_messages):
-    base_prompt = config["base_prompt"]
-    try:
-        # Concatenate all previous messages in the thread for context
-        thread_text = "\n\n".join([msg.get('text', '') for msg in thread_messages])
-        full_content = f"{thread_text}\n\n{content}"
-        response = openai_client.chat.completions.create(model=config["image_analysis"]["model"], messages=[
-            {"role": "system", "content": base_prompt},
-            {"role": "user", "content": full_content}
-        ])
-        return response.choices[0].message.content.strip()
-    except Exception as e:
-        logger.error(f"Failed to interact with OpenAI: {str(e)}")
-        return "Failed to generate response."
+def cleanup():
+    """Clean up resources before Lambda shutdown."""
+    mcp_handler.cleanup()
 
-
-def post_message_to_slack(channel, message, thread_ts):
-    try:
-        slack_client.chat_postMessage(
-            channel=channel,
-            text=message,
-            thread_ts=thread_ts
-        )
-    except SlackApiError as e:
-        logger.error(f"Slack API Error: {str(e)}")
+# Register cleanup handler
+import atexit
+atexit.register(cleanup)
