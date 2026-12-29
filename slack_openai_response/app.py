@@ -20,10 +20,13 @@ def get_secret(secret_name):
     try:
         response = secrets_client.get_secret_value(SecretId=secret_name)
         secret = json.loads(response.get('SecretString') or base64.b64decode(response.get('SecretBinary')))
-        return secret if secret else logger.error(f"No secret value found for {secret_name}")
+        if not secret:
+            logger.error(f"No secret value found for {secret_name}")
+            return None
+        return secret
     except ClientError as e:
         logger.error(f"Unable to retrieve secret {secret_name}: {str(e)}")
-        raise e
+        raise
 
 
 slack_bot_token = get_secret(os.getenv('SLACK_BOT_TOKEN_SECRET_NAME'))['SLACK_BOT_TOKEN']
@@ -62,12 +65,14 @@ def lambda_handler(event, _):
             return {'statusCode': 200, 'body': 'Stop word detected, no response'}
 
         if slack_event.get('subtype') == 'file_share':
-            handle_file_share_event(slack_event, response_channel, thread_ts, thread_messages)
+            handle_file_share_event(slack_event, response_channel, thread_ts)
         elif 'text' in slack_event:
             handle_text_event(slack_event, response_channel, thread_ts, thread_messages)
         else:
             logger.info("No content to process in the event")
             return {'statusCode': 200, 'body': 'No content to process'}
+
+        return {'statusCode': 200, 'body': 'OK'}
 
     except Exception as e:
         logger.error(f"Error processing Slack event: {str(e)}")
@@ -75,9 +80,7 @@ def lambda_handler(event, _):
 
 
 def is_latest_message_from_bot(thread_messages):
-    if thread_messages and thread_messages[-1].get('user') == bot_user_id:
-        return True
-    return False
+    return bool(thread_messages and thread_messages[-1].get('user') == bot_user_id)
 
 
 def respond_to_challenge(challenge):
@@ -92,7 +95,7 @@ def get_thread_messages(channel, thread_ts):
     try:
         response = slack_client.conversations_replies(channel=channel, ts=thread_ts, inclusive=True, limit=100)
         messages = response.get('messages', [])
-        while response['has_more']:
+        while response.get('has_more'):
             response = slack_client.conversations_replies(channel=channel, ts=thread_ts,
                                                           cursor=response['response_metadata']['next_cursor'],
                                                           inclusive=True, limit=100)
@@ -107,24 +110,24 @@ def contains_stop_word(messages):
     return any(config["stop_word"] in message.get('text', '').lower() for message in messages)
 
 
-def handle_file_share_event(slack_event, response_channel, thread_ts, thread_messages):
+def handle_file_share_event(slack_event, response_channel, thread_ts):
     logger.info("Processing file share event")
     user_content = slack_event.get('text', '')
     for file in slack_event.get('files', []):
-        process_file(file, response_channel, thread_ts, user_content, thread_messages)
+        process_file(file, response_channel, thread_ts, user_content)
 
 
 def handle_text_event(slack_event, response_channel, thread_ts, thread_messages):
     text_content = slack_event['text'].lower()
     command = next((cmd for cmd in config["text_commands"].values() if cmd in text_content), None)
     if command:
-        process_command(command, text_content, response_channel, thread_ts, thread_messages)
+        process_command(command, text_content, response_channel, thread_ts)
     else:
         openai_response = generate_openai_response(text_content, thread_messages)
         post_message_to_slack(response_channel, openai_response, thread_ts)
 
 
-def process_command(command, text_content, response_channel, thread_ts, thread_messages):
+def process_command(command, text_content, response_channel, thread_ts):
     description = text_content.split(command, 1)[1].strip()
     if command == config["text_commands"]["generate_image"]:
         image_data = openai_image_generation(description)
@@ -138,7 +141,7 @@ def process_command(command, text_content, response_channel, thread_ts, thread_m
                                      config["diffusion_image_generation"]["initial_comment"])
 
 
-def process_file(file, channel, thread_ts, user_content, thread_messages):
+def process_file(file, channel, thread_ts, user_content):
     try:
         file_url = file['url_private']
         headers = {'Authorization': f'Bearer {slack_bot_token}'}
@@ -149,18 +152,18 @@ def process_file(file, channel, thread_ts, user_content, thread_messages):
             with open(file_path, 'wb') as f:
                 f.write(response.content)
             logger.info("File downloaded and saved: %s", file_path)
-            analyze_file(file_path, file['mimetype'], channel, thread_ts, user_content, thread_messages)
+            analyze_file(file_path, file['mimetype'], channel, thread_ts, user_content)
         else:
             logger.error(f"Failed to download the file: {file_url}")
     except Exception as e:
         logger.error(f"Error processing file: {str(e)}")
 
 
-def analyze_file(file_path, mimetype, channel, thread_ts, user_content, thread_messages):
+def analyze_file(file_path, mimetype, channel, thread_ts, user_content):
     if mimetype.startswith('image/'):
-        analyze_image(file_path, channel, thread_ts, user_content, thread_messages)
+        analyze_image(file_path, channel, thread_ts, user_content)
     else:
-        analyze_document(file_path, channel, thread_ts, mimetype, user_content, thread_messages)
+        analyze_document(file_path, channel, thread_ts, mimetype, user_content)
 
 
 def encode_image(image_path):
@@ -168,54 +171,44 @@ def encode_image(image_path):
         return base64.b64encode(image_file.read()).decode('utf-8')
 
 
-def analyze_image(file_path, channel, thread_ts, user_content, thread_messages):
+def analyze_image(file_path, channel, thread_ts, user_content):
     user_content = user_content or config["image_analysis"]["analysis_prompt"]
     try:
         base64_image = encode_image(file_path)
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {openai_api_key}"
-        }
-        payload = {
-            "model": config["image_analysis"]["model"],
-            "messages": [
+        response = openai_client.chat.completions.create(
+            model=config["image_analysis"]["model"],
+            messages=[
                 {"role": "user", "content": [
                     {"type": "text", "text": user_content},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
                 ]}
             ],
-            "max_tokens": config["image_analysis"]["max_tokens"]
-        }
-        response = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload)
-        analysis_result = response.json()['choices'][0]['message']['content']
+            max_tokens=config["image_analysis"]["max_tokens"]
+        )
+        analysis_result = response.choices[0].message.content
         post_message_to_slack(channel, analysis_result, thread_ts)
     except Exception as e:
         logger.error(f"Failed to analyze image with OpenAI: {str(e)}")
         post_message_to_slack(channel, "Failed to analyze the image.", thread_ts)
 
 
-def analyze_document(file_path, channel, thread_ts, mimetype, user_content, thread_messages):
+def analyze_document(file_path, channel, thread_ts, mimetype, user_content):
     user_content = user_content or config["image_analysis"]["analysis_prompt"]
     try:
         with open(file_path, "rb") as f:
             file_bytes = f.read()
         base64_file = base64.b64encode(file_bytes).decode('utf-8')
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {openai_api_key}"
-        }
-        payload = {
-            "model": config["image_analysis"]["model"],
-            "messages": [
+        response = openai_client.chat.completions.create(
+            model=config["image_analysis"]["model"],
+            messages=[
                 {"role": "user", "content": [
                     {"type": "text", "text": user_content},
-                    {"type": "file", "file": {"file": f"data:{mimetype};base64,{base64_file}"}}
+                    {"type": "file", "file": {"file_data": f"data:{mimetype};base64,{base64_file}"}}
                 ]}
             ],
-            "max_tokens": config["image_analysis"]["max_tokens"]
-        }
-        response = requests.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload)
-        analysis_result = response.json()['choices'][0]['message']['content']
+            max_tokens=config["image_analysis"]["max_tokens"]
+        )
+        analysis_result = response.choices[0].message.content
         post_message_to_slack(channel, f"Document analysis result: {analysis_result}", thread_ts)
     except Exception as e:
         logger.error(f"Failed to analyze document with OpenAI: {str(e)}")
@@ -224,13 +217,22 @@ def analyze_document(file_path, channel, thread_ts, mimetype, user_content, thre
 
 def openai_image_generation(description):
     try:
-        response = openai_client.images.generate(prompt=description, n=config["image_generation"]["n"],
-                                                 size=config["image_generation"]["size"],
-                                                 model=config["image_generation"]["model"])
+        response = openai_client.images.generate(
+            prompt=description,
+            n=config["image_generation"]["n"],
+            size=config["image_generation"]["size"],
+            model=config["image_generation"]["model"],
+            quality=config["image_generation"].get("quality", "medium")
+        )
+        image_b64 = response.data[0].b64_json
+        if image_b64:
+            return base64.b64decode(image_b64)
         image_url = response.data[0].url
-        image_response = requests.get(image_url)
-        image_response.raise_for_status()
-        return image_response.content
+        if image_url:
+            image_response = requests.get(image_url)
+            image_response.raise_for_status()
+            return image_response.content
+        return None
     except Exception as e:
         logger.error(f"Failed to generate image with OpenAI: {str(e)}")
         return None
@@ -249,7 +251,7 @@ def generate_stability_image(description):
                 "prompt": description,
                 "aspect_ratio": config["diffusion_image_generation"].get("aspect_ratio", "1:1"),
                 "mode": config["diffusion_image_generation"].get("mode", "text-to-image"),
-                "model": config["diffusion_image_generation"].get("model", "sd3-turbo"),
+                "model": config["diffusion_image_generation"].get("model", "sd3.5-large-turbo"),
                 "output_format": config["diffusion_image_generation"].get("output_format", "jpeg")
             }
         )
@@ -280,13 +282,15 @@ def post_image_file_to_slack(channel, image_data, thread_ts, initial_comment):
 def generate_openai_response(content, thread_messages):
     base_prompt = config["base_prompt"]
     try:
-        # Concatenate all previous messages in the thread for context
         thread_text = "\n\n".join([msg.get('text', '') for msg in thread_messages])
         full_content = f"{thread_text}\n\n{content}"
-        response = openai_client.chat.completions.create(model=config["image_analysis"]["model"], messages=[
-            {"role": "system", "content": base_prompt},
-            {"role": "user", "content": full_content}
-        ])
+        response = openai_client.chat.completions.create(
+            model=config["image_analysis"]["model"],
+            messages=[
+                {"role": "system", "content": base_prompt},
+                {"role": "user", "content": full_content}
+            ]
+        )
         return response.choices[0].message.content.strip()
     except Exception as e:
         logger.error(f"Failed to interact with OpenAI: {str(e)}")

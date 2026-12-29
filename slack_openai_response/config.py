@@ -5,7 +5,7 @@ config = {
     },
     "image_analysis": {
         "model": "gpt-4o-mini",
-        "max_tokens": 300,
+        "max_tokens": 1024,
         "analysis_prompt": (
             "Уявіть, що ви AI-консультант з IT, ваше ім'я BugFixer3000, який володіє дотепним гумором. "
             "Наче найкращий гуморист світу, зроби короткий, веселий, трохи саркастичний коментар "
@@ -15,24 +15,19 @@ config = {
         )
     },
     "image_generation": {
-        "initial_comment": "Ось згенероване DALL-E 3 зображення:",
-        "model": "dall-e-3",
+        "initial_comment": "Ось згенероване зображення:",
+        "model": "gpt-image-1",
         "size": "1024x1024",
+        "quality": "medium",
         "n": 1
     },
     "diffusion_image_generation": {
         "initial_comment": "Ось згенероване Stable Diffusion зображення:",
         "endpoint": "https://api.stability.ai/v2beta/stable-image/generate/sd3",
-        "model": "sd3-turbo",
+        "model": "sd3.5-large-turbo",
         "aspect_ratio": "1:1",
         "mode": "text-to-image",
-        "output_format": "jpeg",
-        "cfg_scale": 7,
-        "clip_guidance_preset": "FAST_BLUE",
-        "height": 1024,
-        "width": 1024,
-        "samples": 1,
-        "steps": 150
+        "output_format": "jpeg"
     },
     "base_prompt": (
         "Ти - AI-консультант на ім'я BugFixer3000, відомий своїм дотепним гумором і професійними жартами. "
